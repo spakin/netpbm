@@ -23,10 +23,22 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/spakin/netpbm/npcolor"
+)
+
+var (
+	// ErrParsing indicates the Netpbm image could not be parsed.
+	ErrParsing = errors.New("parse error")
+
+	// ErrRejected indicates the supplied DecodeOptions reject this image.
+	// As a special case, it also indicates that the image require more
+	// data bytes than can be represented by an int.
+	ErrRejected = errors.New("rejected by decode options")
 )
 
 // A netpbmReader extends bufio.Reader with the ability to read bytes
@@ -89,8 +101,10 @@ func (nr *netpbmReader) GetLineAsKeyValue() []string {
 	return []string{fs[0], strings.TrimSpace(fs[1])}
 }
 
-// GetNextInt returns the next base-10 integer read from a netpbmReader,
-// skipping preceding whitespace and comments.
+// GetNextInt returns the next positive base-10 integer read from a
+// netpbmReader, skipping preceding whitespace and comments.  On error, it
+// leaves the reader in the error state.  An EOF that occurs *after* the
+// integer is not considered an error.
 func (nr *netpbmReader) GetNextInt() int {
 	// Find the first digit.
 	var c rune
@@ -104,19 +118,38 @@ func (nr *netpbmReader) GetNextInt() int {
 		}
 	}
 	if nr.err != nil {
+		if nr.err == io.EOF {
+			// Return a better error message than just "EOF".
+			nr.err = fmt.Errorf("unexpected end of file: %w", ErrParsing)
+		}
 		return -1
 	}
 
-	// Read while we have base-10 digits.  Return the resulting int.
-	value := int(c - '0')
+	// Read while we have base-10 digits.
+	vStr := make([]rune, 0, 20)
+	vStr = append(vStr, c)
 	for c = nr.GetNextByteAsRune(); unicode.IsDigit(c); c = nr.GetNextByteAsRune() {
-		value = value*10 + int(c-'0')
+		vStr = append(vStr, c)
 	}
-	if nr.err != nil && nr.err != io.EOF {
+	switch nr.err {
+	case nil:
+		// No error: un-read the non-digit we accidentally read.
+		nr.err = nr.UnreadByte()
+		if nr.err != nil {
+			return -1
+		}
+	case io.EOF:
+		// Input stream ended with the number: clear the error status.
+		nr.err = nil
+	default:
+		// Unexpected error: fail.
 		return -1
 	}
-	nr.err = nr.UnreadByte()
-	if nr.err != nil {
+
+	// Return the resulting int.
+	value, err := strconv.Atoi(string(vStr))
+	if err != nil {
+		nr.err = err
 		return -1
 	}
 	return value
@@ -127,7 +160,7 @@ func (nr *netpbmReader) GetNextInt() int {
 // whitespace character as well as the final carriage return and/or line feed.
 func (nr *netpbmReader) GetIntsAndComments(n int) ([]int, []string, error) {
 	// Initialize a state machine.
-	num := 0                         // Current number
+	digits := make([]rune, 0, 20)    // Current number as a list of digit runes
 	numbers := make([]int, 0, n)     // All numbers
 	cmt := make([]rune, 0, 100)      // Current comment
 	comments := make([]string, 0, 1) // All strings
@@ -150,23 +183,28 @@ RuneLoop:
 			}
 			if c >= '0' && c <= '9' {
 				state = InDigit
-				num = int(c - '0')
+				digits = digits[:0]
+				digits = append(digits, c)
 			} else if c == '#' {
 				state = InComment
 				prevState = InSpace
 			} else if c == 0 {
-				return nil, nil, errors.New("Unexpected EOF in Netpbm header")
+				return nil, nil, fmt.Errorf("unexpected EOF in Netpbm header: %w", ErrParsing)
 			} else {
-				return nil, nil, fmt.Errorf("Unexpected header character %q", c)
+				return nil, nil, fmt.Errorf("unexpected header character %q: %w", c, ErrParsing)
 			}
 
 		case InDigit:
 			// Read a base-10 number.
 			for c = nr.GetNextByteAsRune(); c >= '0' && c <= '9'; c = nr.GetNextByteAsRune() {
-				num = num*10 + int(c-'0')
+				digits = append(digits, c)
 			}
 			if unicode.IsSpace(c) {
 				state = InSpace
+				num, err := strconv.Atoi(string(digits))
+				if err != nil {
+					return nil, nil, err
+				}
 				numbers = append(numbers, num)
 				if len(numbers) == n {
 					return numbers, comments, nil
@@ -175,9 +213,9 @@ RuneLoop:
 				state = InComment
 				prevState = InDigit
 			} else if c == 0 {
-				return nil, nil, errors.New("Unexpected EOF in Netpbm header")
+				return nil, nil, fmt.Errorf("unexpected EOF in Netpbm header: %w", ErrParsing)
 			} else {
-				return nil, nil, fmt.Errorf("Unexpected header character %q", c)
+				return nil, nil, fmt.Errorf("unexpected header character %q: %w", c, ErrParsing)
 			}
 
 		case InComment:
@@ -198,7 +236,7 @@ RuneLoop:
 			break RuneLoop
 		}
 	}
-	return nil, nil, errors.New("Unexpected EOF in Netpbm header")
+	return nil, nil, fmt.Errorf("unexpected EOF in Netpbm header: %w", ErrParsing)
 }
 
 // GetASCIIData reads ASCII base-10 integers until the input array is filled.
@@ -206,7 +244,6 @@ RuneLoop:
 func (nr *netpbmReader) GetASCIIData(maxVal int, data []uint8) bool {
 	// Read ASCII base-10 integers until no more remain.
 	if maxVal < 256 {
-
 		for i := 0; i < len(data); i++ {
 			val := nr.GetNextInt()
 			switch {
@@ -246,6 +283,88 @@ type netpbmHeader struct {
 	Comments  []string // Aggregated list of comment lines
 }
 
+// productInRange returns true if a sequence of ints can be multiplied without
+// integer wraparound.  This is a helper method for Validate.
+func (nh netpbmHeader) productInRange(x int, ys ...int) bool {
+	if x == 0 {
+		return true
+	}
+	for _, y := range ys {
+		if y == 0 {
+			return true
+		}
+		z := x * y
+		if (z < 0) == ((x < 0) != (y < 0)) {
+			if z/y == x {
+				x = z
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// Validate returns a non-nil error if a netpbmHeader is invalid,
+func (nh netpbmHeader) Validate() error {
+	// Ensure that each field lies within its valid range.
+	switch {
+	case nh.Width < 1:
+		return fmt.Errorf("width (%d) is nonpositive: %w", nh.Width, ErrParsing)
+	case nh.Height < 1:
+		return fmt.Errorf("height (%d) is nonpositive: %w", nh.Height, ErrParsing)
+	case nh.Depth < 1:
+		return fmt.Errorf("depth (%d) is nonpositive: %w", nh.Depth, ErrParsing)
+	case nh.Maxval < 1 || nh.Maxval > 65535:
+		return fmt.Errorf("maximum channel value (%d) lies outside [1, 65535]: %w", nh.Maxval, ErrParsing)
+	}
+
+	// Ensure that width*height*depth*|maxval| does not overflow an int.
+	mvBytes := 1
+	if nh.Maxval > 255 {
+		mvBytes = 2
+	}
+	if !nh.productInRange(nh.Width, nh.Height, nh.Depth, mvBytes) {
+		return fmt.Errorf("width (%d) * height (%d) * depth (%d) * |maxval| (%d) overflows int (%d): %w",
+			nh.Width, nh.Height, nh.Depth, mvBytes, math.MaxInt, ErrRejected)
+	}
+	return nil
+}
+
+// DataBytes returns the number of bytes that are needed to store the image
+// data.  We know from a prior call to Validate that the number of bytes will
+// not overflow an int.  DataBytes accepts a DecodeOptions because
+// DecodeOptions may specify a format promotion that will increase the byte
+// count.
+func (nh netpbmHeader) DataBytes(opts *DecodeOptions) int {
+	// Compute the maximum depth between the original and the target image.
+	depth := nh.Depth
+	switch opts.Target {
+	case PBM, PGM:
+		if depth < 1 {
+			depth = 1
+		}
+	case PPM:
+		if depth < 3 {
+			depth = 3
+		}
+	}
+
+	// Compute the maximum number of bytes needed to represent the maximum
+	// channel value in either the original or the target image.
+	mvBytes := 1
+	switch {
+	case nh.Maxval > 255:
+		mvBytes = 2
+	case (nh.Magic == "P1" || nh.Magic == "P4") && opts.Target != PBM && opts.PBMMaxValue > 255:
+		mvBytes = 2
+	}
+
+	// Compute and return the number of data bytes.
+	nBytes := nh.Width * nh.Height * depth * mvBytes
+	return nBytes
+}
+
 // getMagic is a helper function for GetNetpbmHeader that returns a Netpbm
 // magic pattern: "P" followed by a digit followed by a whitespace character.
 // Bounds-checking is performed on the digit.  getMagic returns the magic value
@@ -266,15 +385,15 @@ func (nr *netpbmReader) getMagic(min, max rune) (string, bool) {
 }
 
 // GetNetpbmHeader parses the entire header (PBM, PGM, or PPM; raw or
-// plain) and returns it as a netpbmHeader (plus a success value).
-func (nr *netpbmReader) GetNetpbmHeader() (netpbmHeader, bool) {
+// plain) and returns it as a netpbmHeader.
+func (nr *netpbmReader) GetNetpbmHeader() (netpbmHeader, error) {
 	var header netpbmHeader
 
 	// Read the magic value and skip the following whitespace.
 	var ok bool
 	header.Magic, ok = nr.getMagic('1', '6')
 	if !ok {
-		return netpbmHeader{}, false
+		return netpbmHeader{}, fmt.Errorf("invalid Netpbm header: %w", ErrParsing)
 	}
 
 	// PBM files (raw or plain) don't specify a maximum channel.  All other
@@ -284,7 +403,7 @@ func (nr *netpbmReader) GetNetpbmHeader() (netpbmHeader, bool) {
 		header.Maxval = 1
 		nums, comments, err := nr.GetIntsAndComments(2)
 		if err != nil {
-			return netpbmHeader{}, false
+			return netpbmHeader{}, err
 		}
 		header.Width = nums[0]
 		header.Height = nums[1]
@@ -293,19 +412,34 @@ func (nr *netpbmReader) GetNetpbmHeader() (netpbmHeader, bool) {
 	default:
 		nums, comments, err := nr.GetIntsAndComments(3)
 		if err != nil {
-			return netpbmHeader{}, false
+			return netpbmHeader{}, err
 		}
 		header.Width = nums[0]
 		header.Height = nums[1]
 		header.Maxval = nums[2]
 		header.Comments = comments
 	}
-	if nr.Err() != nil || header.Maxval < 1 || header.Maxval > 65535 {
-		return netpbmHeader{}, false
+
+	// Set the depth appropriately.  PPM and Plain PPM have depth 3; PGM
+	// and PBM have depth 1.
+	switch header.Magic {
+	case "P3", "P6":
+		header.Depth = 3
+	default:
+		header.Depth = 1
 	}
 
-	// Return the header and a success code.
-	return header, true
+	// Reject erroneous headers.
+	if nr.Err() != nil {
+		return netpbmHeader{}, nr.Err()
+	}
+	err := header.Validate()
+	if err != nil {
+		return netpbmHeader{}, err
+	}
+
+	// Return the header and a success status.
+	return header, nil
 }
 
 // An Image extends image.Image to include a few extra methods.
@@ -355,6 +489,7 @@ type DecodeOptions struct {
 	Target      Format // Netpbm format to return
 	Exact       bool   // true=allow only Target; false=promote lesser formats
 	PBMMaxValue uint16 // Maximum channel value to use when promoting a PBM image (0=default)
+	DataLimit   int    // Cap on the number of data bytes the image is allowed to allocate
 }
 
 // DecodeConfigWithComments returns image metadata without decoding the entire
@@ -374,24 +509,28 @@ func DecodeConfigWithComments(r io.Reader) (image.Config, []string, error) {
 
 	// Invoke the decode function corresponding to the magic number.
 	if magic[0] != 'P' {
-		return image.Config{}, nil, errors.New("Not a Netpbm image")
+		return image.Config{}, nil, fmt.Errorf("not a Netpbm image: %w", ErrParsing)
 	}
 	switch magic[1] {
 	case '1', '4':
 		// PBM
-		return decodeConfigPBMWithComments(rr)
+		img, hdr, err := decodeConfigPBMWithHeader(rr, nil)
+		return img, hdr.Comments, err
 	case '2', '5':
 		// PGM
-		return decodeConfigPGMWithComments(rr)
+		img, hdr, err := decodeConfigPGMWithHeader(rr, nil)
+		return img, hdr.Comments, err
 	case '3', '6':
 		// PPM
-		return decodeConfigPPMWithComments(rr)
+		img, hdr, err := decodeConfigPPMWithHeader(rr, nil)
+		return img, hdr.Comments, err
 	case '7':
 		// PAM
-		return decodeConfigPAMWithComments(rr)
+		img, hdr, err := decodeConfigPAMWithHeader(rr, nil)
+		return img, hdr.Comments, err
 	default:
 		// None of the above
-		return image.Config{}, nil, fmt.Errorf("Unrecognized magic sequence %q", string(magic))
+		return image.Config{}, nil, fmt.Errorf("unrecognized magic sequence %q: %w", string(magic), ErrParsing)
 	}
 }
 
@@ -416,7 +555,7 @@ func DecodeWithComments(r io.Reader, opts *DecodeOptions) (Image, []string, erro
 		return nil, nil, err
 	}
 	if magic[0] != 'P' {
-		return nil, nil, errors.New("Not a Netpbm image")
+		return nil, nil, fmt.Errorf("not a Netpbm image: %w", ErrParsing)
 	}
 
 	// Provide default options.
@@ -430,61 +569,73 @@ func DecodeWithComments(r io.Reader, opts *DecodeOptions) (Image, []string, erro
 	if o.Exact && o.Target == PNM {
 		// PNM isn't its own format so it doesn't make sense to try to
 		// read exactly a PNM file.
-		return nil, nil, errors.New("Exact=true is incompatible with Target=PNM")
+		panic(fmt.Sprintf("Exact=true is incompatible with Target=PNM"))
 	}
 
 	// Invoke the decode function corresponding to the magic number.
 	var img image.Image   // Image to return
+	var hdr netpbmHeader  // Netpbm header information
 	var comments []string // Comments appearing in the image header
+	errReject := func(format string) error {
+		return fmt.Errorf("cannot accept a %s image: %w", format, ErrRejected)
+	}
 	switch magic[1] {
 	case '1':
 		// Plain PBM
 		if o.Exact && o.Target != PBM {
-			return nil, nil, errors.New("PBM rejected by Decode options")
+			return nil, nil, errReject("PBM")
 		}
-		img, comments, err = decodePBMPlainWithComments(rr)
+		img, hdr, err = decodePBMPlainWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '2':
 		// Plain PGM
 		if o.Exact && o.Target != PGM {
-			return nil, nil, errors.New("PGM rejected by Decode options")
+			return nil, nil, errReject("PGM")
 		}
-		img, comments, err = decodePGMPlainWithComments(rr)
+		img, hdr, err = decodePGMPlainWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '3':
 		// Plain PPM
 		if o.Exact && o.Target != PPM {
-			return nil, nil, errors.New("PPM rejected by Decode options")
+			return nil, nil, errReject("PPM")
 		}
-		img, comments, err = decodePPMPlainWithComments(rr)
+		img, hdr, err = decodePPMPlainWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '4':
 		// Raw PBM
 		if o.Exact && o.Target != PBM {
-			return nil, nil, errors.New("PBM rejected by Decode options")
+			return nil, nil, errReject("PBM")
 		}
-		img, comments, err = decodePBMWithComments(rr)
+		img, hdr, err = decodePBMWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '5':
 		// Raw PGM
 		if o.Exact && o.Target != PGM {
-			return nil, nil, errors.New("PGM rejected by Decode options")
+			return nil, nil, errReject("PGM")
 		}
-		img, comments, err = decodePGMWithComments(rr)
+		img, hdr, err = decodePGMWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '6':
 		// Raw PPM
 		if o.Exact && o.Target != PPM {
-			return nil, nil, errors.New("PPM rejected by Decode options")
+			return nil, nil, errReject("PPM")
 		}
-		img, comments, err = decodePPMWithComments(rr)
+		img, hdr, err = decodePPMWithHeader(rr, opts)
+		comments = hdr.Comments
 	case '7':
 		// PAM
-		img, comments, err = decodePAMWithComments(rr)
+		img, hdr, err = decodePAMWithHeader(rr, opts)
 		if err != nil {
 			return nil, nil, err
 		}
 		if o.Exact && img.(Image).Format() != o.Target {
-			return nil, nil, fmt.Errorf("%s-flavored PAM rejected by Decode options", img.(Image).Format())
+			e := errReject(fmt.Sprintf("%s-flavored PAM", img.(Image).Format()))
+			return nil, nil, e
 		}
+		comments = hdr.Comments
 	default:
 		// None of the above
-		return nil, nil, fmt.Errorf("Unrecognized magic sequence %q", string(magic))
+		return nil, nil, fmt.Errorf("unrecognized magic sequence %q: %w", string(magic), ErrParsing)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -507,13 +658,13 @@ func DecodeWithComments(r io.Reader, opts *DecodeOptions) (Image, []string, erro
 		if ok {
 			return nimg, comments, nil
 		}
-		return nil, nil, errors.New("Failed to remove the alpha channel")
+		panic(fmt.Sprintf("Failed to remove the alpha channel"))
 	}
 
 	// If requested, promote the image to a richer format.  We've already
 	// rejected the case of a mismatch when mismatches are forbidden.
 	if nimg.Format() > o.Target {
-		return nil, nil, fmt.Errorf("Cannot demote a %s image to a %s image", nimg.Format(), o.Target)
+		return nil, nil, fmt.Errorf("cannot demote a %s image to a %s image: %w", nimg.Format(), o.Target, ErrRejected)
 	}
 	for nimg.Format() < o.Target {
 		switch nimg.Format() {
@@ -537,7 +688,7 @@ func DecodeWithComments(r io.Reader, opts *DecodeOptions) (Image, []string, erro
 	return nimg, comments, nil
 }
 
-// Decode reads a Netpbm image from r and returns it as an Image.  a
+// Decode reads a Netpbm image from r and returns it as an Image.  Pass in a
 // bufio.Reader if you intend to read data following the image.
 func Decode(r io.Reader, opts *DecodeOptions) (Image, error) {
 	img, _, err := DecodeWithComments(r, opts)
@@ -642,7 +793,7 @@ func Encode(w io.Writer, img image.Image, opts *EncodeOptions) error {
 	case PAM:
 		return encodePAM(w, img, &o)
 	default:
-		return fmt.Errorf("Invalid Netpbm format specified (%s)", o.Format)
+		panic(fmt.Sprintf("Invalid Netpbm format specified (%s)", o.Format))
 	}
 }
 

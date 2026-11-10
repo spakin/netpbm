@@ -5,7 +5,6 @@ package netpbm
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -64,10 +63,10 @@ func (p *BW) PromoteToGrayM32(m uint16) *GrayM32 {
 	return gray
 }
 
-// decodeConfigPBMWithComments reads and parses a PBM header, either "raw"
-// (binary) or "plain" (ASCII).  Unlike decodeConfigPBM, it also returns any
-// comments appearing in the file.
-func decodeConfigPBMWithComments(r io.Reader) (image.Config, []string, error) {
+// decodeConfigPBMWithHeader reads and parses a PBM header, either "raw"
+// (binary) or "plain" (ASCII).  Unlike decodeConfigPBM, it also returns the
+// Netpbm header.
+func decodeConfigPBMWithHeader(r io.Reader, opts *DecodeOptions) (image.Config, netpbmHeader, error) {
 	// We really want a bufio.Reader.  If we were given one, use it.  If
 	// not, create a new one.
 	br, ok := r.(*bufio.Reader)
@@ -77,13 +76,20 @@ func decodeConfigPBMWithComments(r io.Reader) (image.Config, []string, error) {
 	nr := newNetpbmReader(br)
 
 	// Parse the PBM header.
-	header, ok := nr.GetNetpbmHeader()
-	if !ok {
-		err := nr.Err()
-		if err == nil {
-			err = errors.New("Invalid PBM header")
+	header, err := nr.GetNetpbmHeader()
+	if err != nil {
+		return image.Config{}, netpbmHeader{}, err
+	}
+
+	// Ensure the header does not describe an image that exceeds the
+	// limitations specified in the decode options.
+	if opts != nil && opts.DataLimit > 0 {
+		dBytes := header.DataBytes(opts)
+		if dBytes > opts.DataLimit {
+			e := fmt.Errorf("PBM image's data size of %d bytes exceeds the imposed limit of %d bytes: %w",
+				dBytes, opts.DataLimit, ErrRejected)
+			return image.Config{}, netpbmHeader{}, e
 		}
-		return image.Config{}, nil, err
 	}
 
 	// Store the image configuration.
@@ -96,24 +102,24 @@ func decodeConfigPBMWithComments(r io.Reader) (image.Config, []string, error) {
 	colorMap[0] = color.RGBA{255, 255, 255, 255}
 	colorMap[1] = color.RGBA{0, 0, 0, 255}
 	cfg.ColorModel = colorMap
-	return cfg, header.Comments, nil
+	return cfg, header, nil
 }
 
 // decodeConfigPBM reads and parses a PBM header, either "raw"
 // (binary) or "plain" (ASCII).
-func decodeConfigPBM(r io.Reader) (image.Config, error) {
-	img, _, err := decodeConfigPBMWithComments(r)
+func decodeConfigPBM(r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	img, _, err := decodeConfigPBMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePBMWithComments reads a complete "raw" (binary) PBM image.  Unlike
-// decodePBM, it also returns any comments appearing in the file.
-func decodePBMWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePBMWithHeader reads a complete "raw" (binary) PBM image.  Unlike
+// decodePBM, it also returns the Netpbm header.
+func decodePBMWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a B&W image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPBMWithComments(br)
+	config, header, err := decodeConfigPBMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 	img := NewBW(image.Rect(0, 0, config.Width, config.Height))
 
@@ -127,7 +133,10 @@ ReadLoop:
 		var nRead int
 		nRead, err = nr.Read(buf)
 		if nRead == 0 && err != nil {
-			return nil, nil, err
+			if err == io.EOF {
+				err = fmt.Errorf("failed to read the expected amount of binary PBM data: %w", ErrParsing)
+			}
+			return nil, netpbmHeader{}, err
 		}
 		for _, oneByte := range buf[:nRead] {
 			for i := 7; i >= 0; i-- {
@@ -145,36 +154,36 @@ ReadLoop:
 			}
 		}
 	}
-	return img, comments, nil
+	return img, header, nil
 }
 
 // decodePBM reads a complete "raw" (binary) PBM image.
-func decodePBM(r io.Reader) (image.Image, error) {
-	img, _, err := decodePBMWithComments(r)
+func decodePBM(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePBMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePBMPlainWithComments reads a complete "plain" (ASCII) PBM image.
-// Unlike decodePBMPlain, it also returns any comments appearing in the file.
-func decodePBMPlainWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePBMPlainWithHeader reads a complete "plain" (ASCII) PBM image.
+// Unlike decodePBMPlain, it also returns the Netpbm header.
+func decodePBMPlainWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a B&W image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPBMWithComments(br)
+	config, header, err := decodeConfigPBMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 	img := NewBW(image.Rect(0, 0, config.Width, config.Height))
 
 	// Define a simple error handler.
 	nr := newNetpbmReader(br)
-	badness := func() (image.Image, []string, error) {
+	badness := func() (image.Image, netpbmHeader, error) {
 		// Something went wrong.  Either we have an error code to
 		// explain what or we make up a generic error message.
 		err := nr.Err()
 		if err == nil {
-			err = errors.New("Failed to parse ASCII PBM data")
+			err = fmt.Errorf("failed to parse ASCII PBM data: %w", ErrParsing)
 		}
-		return img, nil, err
+		return img, netpbmHeader{}, err
 	}
 
 	// Read bits (ASCII "0" or "1") until no more remain.
@@ -193,19 +202,31 @@ func decodePBMPlainWithComments(r io.Reader) (image.Image, []string, error) {
 			return badness()
 		}
 	}
-	return img, comments, nil
+	return img, header, nil
 }
 
 // decodePBMPlain reads a complete "plain" (ASCII) PBM image.
-func decodePBMPlain(r io.Reader) (image.Image, error) {
-	img, _, err := decodePBMPlainWithComments(r)
+func decodePBMPlain(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePBMPlainWithHeader(r, opts)
 	return img, err
 }
 
 // Indicate that we can decode both raw and plain PBM files.
 func init() {
-	image.RegisterFormat("pbm", "P4", decodePBM, decodeConfigPBM)
-	image.RegisterFormat("pbm", "P1", decodePBMPlain, decodeConfigPBM)
+	image.RegisterFormat("pbm", "P4",
+		func(r io.Reader) (image.Image, error) {
+			return decodePBM(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPBM(r, nil)
+		})
+	image.RegisterFormat("pbm", "P1",
+		func(r io.Reader) (image.Image, error) {
+			return decodePBMPlain(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPBM(r, nil)
+		})
 }
 
 // encodePBM writes an arbitrary image in PBM format.

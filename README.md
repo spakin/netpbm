@@ -55,6 +55,22 @@ will enable [`image.Decode`](https://pkg.go.dev/image#Decode) to import Netpbm i
 
 Various package-specific functions, types, interfaces, and methods are available only with a normal (not "`_`") `import`.  A normal `import` is needed both to export Netpbm images and to exert more precise control over the Netpbm variants that are allowed to be imported.  See the [`netpbm` API documentation](https://pkg.go.dev/github.com/spakin/netpbm) for details.
 
+Security Considerations
+-----------------------
+
+A malicious user can construct a Netpbm header that corresponds to an image so large that the Go program will exhaust all of its memory allocating sufficient space.  For example, a PPM file that begins with
+```
+P6
+1000000000 1000000000
+65535
+```
+will cause the application to try to allocate 1,000,000,000⋅1,000,000,000⋅3⋅2 = 6 exabytes of memory—even if the header is not actually followed by that much data—and crash from an out-of-memory error.
+
+The [solution proposed in the `image` documentation](https://pkg.go.dev/image#hdr-Security_Considerations) (q.v.) is first to call `image.DecodeConfig`.  The image dimensions can then be inspected, and excessively large images can be rejected.  While this is still the most portable solution as it applies to all image formats, `netpbm` provides a more convenient solution specific to Netpbm images:  `netpbm.Decode` and `netpbm.DecodeWithComments` accept a `netpbm.DecodeOptions` structure, which includes a `DataLimit` field.  If an image requires more than `DataLimit` bytes of data, an error code is returned.  The application can handle that error like any other and safely reject the input image.
+
+One caveat is that if the `netpbm.DecodeOptions` specifies format promotion via the `Target` field, `netpbm` will need to hold both the original and promoted image in memory concurrently.  In this case, `DataLimit` should be reduced accordingly (but it's best to set it much lower than the available memory to begin with).
+
+
 Author
 ------
 

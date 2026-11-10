@@ -4,7 +4,6 @@ package netpbm
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -329,16 +328,16 @@ func NewRGBAM64(r image.Rectangle, m uint16) *RGBAM64 {
 	return &RGBAM64{pix, 8 * w, r, model}
 }
 
-// GetPamHeader parses the entire header of a PAM file (raw or
-// plain) and returns it as a netpbmHeader (plus a success value).
-func (nr *netpbmReader) GetPamHeader() (netpbmHeader, bool) {
+// GetPamHeader parses the entire header of a PAM file (raw or plain) and
+// returns it as a netpbmHeader.
+func (nr *netpbmReader) GetPamHeader() (netpbmHeader, error) {
 	var header netpbmHeader
 
 	// Read the magic value and skip the following whitespace.
 	var ok bool
 	header.Magic, ok = nr.getMagic('7', '7')
 	if !ok {
-		return netpbmHeader{}, false
+		return netpbmHeader{}, fmt.Errorf("invalid Netpbm header: %w", ErrParsing)
 	}
 
 	// Process each line in turn.
@@ -347,13 +346,13 @@ ReadLoop:
 		// Read a line.
 		kv := nr.GetLineAsKeyValue()
 		if nr.Err() != nil {
-			return netpbmHeader{}, false
+			return netpbmHeader{}, nr.Err()
 		}
 		if len(kv) == 0 {
 			continue
 		}
 		if len(kv) == 1 && kv[0] != "ENDHDR" {
-			return netpbmHeader{}, false
+			return netpbmHeader{}, fmt.Errorf("expected \"ENDHDR\" but received %q: %w", kv[0], ErrParsing)
 		}
 
 		// Parse the line.
@@ -378,23 +377,26 @@ ReadLoop:
 		case "#":
 			header.Comments = append(header.Comments, v)
 		default:
-			return netpbmHeader{}, false
+			return netpbmHeader{}, fmt.Errorf("unexpected header key %q: %w", k, ErrParsing)
 		}
 		if err != nil {
-			return netpbmHeader{}, false
+			return netpbmHeader{}, err
 		}
 	}
-	if header.Maxval < 1 || header.Maxval > 65535 {
-		return netpbmHeader{}, false
+
+	// Reject out-of-bounds values.
+	err := header.Validate()
+	if err != nil {
+		return netpbmHeader{}, err
 	}
 
-	// Return the header and a success code.
-	return header, true
+	// Return the header and a success status.
+	return header, nil
 }
 
-// decodeConfigPAMWithComments reads and parses a PAM header.  Unlike
-// decodeConfigPAM, it also returns any comments appearing in the file.
-func decodeConfigPAMWithComments(r io.Reader) (image.Config, []string, error) {
+// decodeConfigPAMWithHeader reads and parses a PAM header.  Unlike
+// decodeConfigPAM, it also returns the Netpbm header.
+func decodeConfigPAMWithHeader(r io.Reader, opts *DecodeOptions) (image.Config, netpbmHeader, error) {
 	// We really want a bufio.Reader.  If we were given one, use it.  If
 	// not, create a new one.
 	br, ok := r.(*bufio.Reader)
@@ -404,13 +406,20 @@ func decodeConfigPAMWithComments(r io.Reader) (image.Config, []string, error) {
 	nr := newNetpbmReader(br)
 
 	// Parse the PAM header.
-	header, ok := nr.GetPamHeader()
-	if !ok {
-		err := nr.Err()
-		if err == nil {
-			err = errors.New("Invalid PAM header")
+	header, err := nr.GetPamHeader()
+	if err != nil {
+		return image.Config{}, netpbmHeader{}, err
+	}
+
+	// Ensure the header does not describe an image that exceeds the
+	// limitations specified in the decode options.
+	if opts != nil && opts.DataLimit > 0 {
+		dBytes := header.DataBytes(opts)
+		if dBytes > opts.DataLimit {
+			e := fmt.Errorf("PAM image's data size of %d bytes exceeds the imposed limit of %d bytes: %w",
+				dBytes, opts.DataLimit, ErrRejected)
+			return image.Config{}, netpbmHeader{}, e
 		}
-		return image.Config{}, nil, err
 	}
 
 	// Store and return the image configuration.
@@ -419,7 +428,7 @@ func decodeConfigPAMWithComments(r io.Reader) (image.Config, []string, error) {
 	cfg.Height = header.Height
 	ttype, ok := ttToInt[header.TupleType]
 	if !ok {
-		return image.Config{}, nil, fmt.Errorf("Unsupported tuple type %q", header.TupleType)
+		return image.Config{}, netpbmHeader{}, fmt.Errorf("unsupported tuple type %q: %w", header.TupleType, ErrParsing)
 	}
 	if header.Maxval < 256 {
 		switch ttype {
@@ -466,23 +475,23 @@ func decodeConfigPAMWithComments(r io.Reader) (image.Config, []string, error) {
 			panic(fmt.Sprintf("Internal error processing tuple type %q", header.TupleType))
 		}
 	}
-	return cfg, header.Comments, nil
+	return cfg, header, nil
 }
 
 // decodeConfigPAM reads and parses a PAM header.
-func decodeConfigPAM(r io.Reader) (image.Config, error) {
-	img, _, err := decodeConfigPAMWithComments(r)
+func decodeConfigPAM(r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	img, _, err := decodeConfigPAMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePAMWithComments reads a complete PAM image.  Unlike decodePAM, it also
-// returns any comments appearing in the file.
-func decodePAMWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePAMWithHeader reads a complete PAM image.  Unlike decodePAM, it also
+// returns the Netpbm header.
+func decodePAMWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a color image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPAMWithComments(br)
+	config, comments, err := decodeConfigPAMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 
 	// Create an appropriate image type.
@@ -547,10 +556,10 @@ func decodePAMWithComments(r io.Reader) (image.Image, []string, error) {
 	for len(data) > 0 {
 		nRead, err := br.Read(data)
 		if err != nil && err != io.EOF {
-			return img, nil, err
+			return img, netpbmHeader{}, err
 		}
 		if nRead == 0 {
-			return img, nil, errors.New("Failed to read binary PPM data")
+			return img, netpbmHeader{}, fmt.Errorf("failed to read the expected amount of binary PAM data: %w", ErrParsing)
 		}
 		data = data[nRead:]
 	}
@@ -558,14 +567,20 @@ func decodePAMWithComments(r io.Reader) (image.Image, []string, error) {
 }
 
 // decodePAM reads a complete PAM image.
-func decodePAM(r io.Reader) (image.Image, error) {
-	img, _, err := decodePAMWithComments(r)
+func decodePAM(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePAMWithHeader(r, opts)
 	return img, err
 }
 
 // Indicate that we can decode PAM files.
 func init() {
-	image.RegisterFormat("pam", "P7", decodePAM, decodeConfigPAM)
+	image.RegisterFormat("pam", "P7",
+		func(r io.Reader) (image.Image, error) {
+			return decodePAM(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPAM(r, nil)
+		})
 }
 
 // encodePAM writes an arbitrary image in PAM format.
@@ -574,7 +589,7 @@ func encodePAM(w io.Writer, img image.Image, opts *EncodeOptions) error {
 	var depth int
 	ttype, ok := ttToInt[opts.TupleType]
 	if !ok {
-		return fmt.Errorf("Unsupported tuple type %q", opts.TupleType)
+		return fmt.Errorf("unsupported tuple type %q: %w", opts.TupleType, ErrParsing)
 	}
 	switch ttype {
 	case pamColorAlpha:

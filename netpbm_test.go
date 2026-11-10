@@ -6,7 +6,9 @@ import (
 	"bufio"
 	"bytes"
 	"compress/flate"
+	"fmt"
 	"image"
+	"io"
 	"strings"
 	"testing"
 )
@@ -287,4 +289,40 @@ func removeCompareAlpha(t *testing.T, imgStrA, imgStrNA string) {
 			}
 		}
 	}
+}
+
+// generateMonochromePPM returns a PPM image that is optionally extended by a
+// given number of channel values (which can be negative to truncate rather
+// than extend).
+func generateMonochromePPM(wd, ht int, plain bool, extend int) io.Reader {
+	var sb strings.Builder
+	nValues := wd*ht*3 + extend
+	if plain {
+		// Plain PPM
+		fmt.Fprintf(&sb, `P3
+%d %d
+255
+`, wd, ht)
+		color := []string{"  0", "128", "255"} // Arbitrary color
+		for i := 0; i < nValues/3; i++ {
+			_, _ = fmt.Fprintf(&sb, " %s %s %s", color[0], color[1], color[2]) // Full color triples
+		}
+		for i := 0; i < nValues%3; i++ {
+			_, _ = fmt.Fprintf(&sb, " %s", color[i])
+		}
+	} else {
+		// Raw PPM
+		fmt.Fprintf(&sb, `P6
+%d %d
+255
+`, wd, ht)
+		color := []byte{0, 128, 255} // Arbitrary color
+		for i := 0; i < nValues/3; i++ {
+			_, _ = sb.Write(color) // Full color triples
+		}
+		for i := 0; i < nValues%3; i++ {
+			_ = sb.WriteByte(color[i]) // Leftover color channels
+		}
+	}
+	return strings.NewReader(sb.String())
 }

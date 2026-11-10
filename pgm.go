@@ -5,7 +5,6 @@ package netpbm
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -274,10 +273,10 @@ func NewGrayM32(r image.Rectangle, m uint16) *GrayM32 {
 	return &GrayM32{pix, 2 * w, r, model}
 }
 
-// decodeConfigPGMWithComments reads and parses a PGM header, either "raw"
-// (binary) or "plain" (ASCII).  Unlike decodeConfigPGM, it also returns any
-// comments appearing in the file.
-func decodeConfigPGMWithComments(r io.Reader) (image.Config, []string, error) {
+// decodeConfigPGMWithHeader reads and parses a PGM header, either "raw"
+// (binary) or "plain" (ASCII).  Unlike decodeConfigPGM, it also returns the
+// Netpbm header.
+func decodeConfigPGMWithHeader(r io.Reader, opts *DecodeOptions) (image.Config, netpbmHeader, error) {
 	// We really want a bufio.Reader.  If we were given one, use it.  If
 	// not, create a new one.
 	br, ok := r.(*bufio.Reader)
@@ -287,13 +286,20 @@ func decodeConfigPGMWithComments(r io.Reader) (image.Config, []string, error) {
 	nr := newNetpbmReader(br)
 
 	// Parse the PGM header.
-	header, ok := nr.GetNetpbmHeader()
-	if !ok {
-		err := nr.Err()
-		if err == nil {
-			err = errors.New("Invalid PGM header")
+	header, err := nr.GetNetpbmHeader()
+	if err != nil {
+		return image.Config{}, netpbmHeader{}, err
+	}
+
+	// Ensure the header does not describe an image that exceeds the
+	// limitations specified in the decode options.
+	if opts != nil && opts.DataLimit > 0 {
+		dBytes := header.DataBytes(opts)
+		if dBytes > opts.DataLimit {
+			e := fmt.Errorf("PGM image's data size of %d bytes exceeds the imposed limit of %d bytes: %w",
+				dBytes, opts.DataLimit, ErrRejected)
+			return image.Config{}, netpbmHeader{}, e
 		}
-		return image.Config{}, nil, err
 	}
 
 	// Store and return the image configuration.
@@ -305,24 +311,24 @@ func decodeConfigPGMWithComments(r io.Reader) (image.Config, []string, error) {
 	} else {
 		cfg.ColorModel = npcolor.GrayM32Model{M: uint16(header.Maxval)}
 	}
-	return cfg, header.Comments, nil
+	return cfg, header, nil
 }
 
 // decodeConfigPGM reads and parses a PGM header, either "raw"
 // (binary) or "plain" (ASCII).
-func decodeConfigPGM(r io.Reader) (image.Config, error) {
-	img, _, err := decodeConfigPGMWithComments(r)
+func decodeConfigPGM(r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	img, _, err := decodeConfigPGMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePGMWithComments reads a complete "raw" (binary) PGM image.  Unlike
-// decodePGM, it also returns any comments appearing in the file.
-func decodePGMWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePGMWithHeader reads a complete "raw" (binary) PGM image.  Unlike
+// decodePGM, it also returns the Netpbm header.
+func decodePGMWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a grayscale image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPGMWithComments(br)
+	config, header, err := decodeConfigPGMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 
 	// Create either a Gray or a Gray16 image.
@@ -349,43 +355,43 @@ func decodePGMWithComments(r io.Reader) (image.Image, []string, error) {
 	for len(data) > 0 {
 		nRead, err := br.Read(data)
 		if err != nil && err != io.EOF {
-			return img, nil, err
+			return img, netpbmHeader{}, err
 		}
 		if nRead == 0 {
-			return img, nil, errors.New("Failed to read binary PGM data")
+			return img, netpbmHeader{}, fmt.Errorf("failed to read the expected amount of binary PGM data: %w", ErrParsing)
 		}
 		data = data[nRead:]
 	}
-	return img, comments, nil
+	return img, header, nil
 }
 
 // decodePGM reads a complete "raw" (binary) PGM image.
-func decodePGM(r io.Reader) (image.Image, error) {
-	img, _, err := decodePGMWithComments(r)
+func decodePGM(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePGMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePGMPlainWithComments reads a complete "plain" (ASCII) PGM image.
-// Unlike decodePGMPlain, it also returns any comments appearing in the file.
-func decodePGMPlainWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePGMPlainWithHeader reads a complete "plain" (ASCII) PGM image.
+// Unlike decodePGMPlain, it also returns the Netpbm header.
+func decodePGMPlainWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a grayscale image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPGMWithComments(br)
+	config, header, err := decodeConfigPGMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 	var img image.Image // Image to return
 
 	// Define a simple error handler.
 	nr := newNetpbmReader(br)
-	badness := func() (image.Image, []string, error) {
+	badness := func() (image.Image, netpbmHeader, error) {
 		// Something went wrong.  Either we have an error code to
 		// explain what or we make up a generic error message.
 		err := nr.Err()
 		if err == nil {
-			err = errors.New("Failed to parse ASCII PGM data")
+			err = fmt.Errorf("failed to parse ASCII PGM data: %w", ErrParsing)
 		}
-		return img, nil, err
+		return img, netpbmHeader{}, err
 	}
 
 	// Create either a Gray or a Gray16 image.
@@ -410,19 +416,31 @@ func decodePGMPlainWithComments(r io.Reader) (image.Image, []string, error) {
 	if !nr.GetASCIIData(maxVal, data) {
 		return badness()
 	}
-	return img, comments, nil
+	return img, header, nil
 }
 
 // decodePGMPlain reads a complete "plain" (ASCII) PGM image.
-func decodePGMPlain(r io.Reader) (image.Image, error) {
-	img, _, err := decodePGMPlainWithComments(r)
+func decodePGMPlain(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePGMPlainWithHeader(r, opts)
 	return img, err
 }
 
 // Indicate that we can decode both raw and plain PGM files.
 func init() {
-	image.RegisterFormat("pgm", "P5", decodePGM, decodeConfigPGM)
-	image.RegisterFormat("pgm", "P2", decodePGMPlain, decodeConfigPGM)
+	image.RegisterFormat("pgm", "P5",
+		func(r io.Reader) (image.Image, error) {
+			return decodePGM(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPGM(r, nil)
+		})
+	image.RegisterFormat("pgm", "P2",
+		func(r io.Reader) (image.Image, error) {
+			return decodePGMPlain(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPGM(r, nil)
+		})
 }
 
 // encodePGM writes an arbitrary image in PGM format.

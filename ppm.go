@@ -5,7 +5,6 @@ package netpbm
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -270,10 +269,10 @@ func NewRGBM64(r image.Rectangle, m uint16) *RGBM64 {
 	return &RGBM64{pix, 6 * w, r, model}
 }
 
-// decodeConfigPPMWithComments reads and parses a PPM header, either "raw"
-// (binary) or "plain" (ASCII).  Unlike decodeConfigPPM, it also returns any
-// comments appearing in the file.
-func decodeConfigPPMWithComments(r io.Reader) (image.Config, []string, error) {
+// decodeConfigPPMWithHeader reads and parses a PPM header, either "raw"
+// (binary) or "plain" (ASCII).  Unlike decodeConfigPPM, it also returns the
+// Netpbm header.
+func decodeConfigPPMWithHeader(r io.Reader, opts *DecodeOptions) (image.Config, netpbmHeader, error) {
 	// We really want a bufio.Reader.  If we were given one, use it.  If
 	// not, create a new one.
 	br, ok := r.(*bufio.Reader)
@@ -283,13 +282,20 @@ func decodeConfigPPMWithComments(r io.Reader) (image.Config, []string, error) {
 	nr := newNetpbmReader(br)
 
 	// Parse the PPM header.
-	header, ok := nr.GetNetpbmHeader()
-	if !ok {
-		err := nr.Err()
-		if err == nil {
-			err = errors.New("Invalid PPM header")
+	header, err := nr.GetNetpbmHeader()
+	if err != nil {
+		return image.Config{}, netpbmHeader{}, err
+	}
+
+	// Ensure the header does not describe an image that exceeds the
+	// limitations specified in the decode options.
+	if opts != nil && opts.DataLimit > 0 {
+		dBytes := header.DataBytes(opts)
+		if dBytes > opts.DataLimit {
+			e := fmt.Errorf("PPM image's data size of %d bytes exceeds the imposed limit of %d bytes: %w",
+				dBytes, opts.DataLimit, ErrRejected)
+			return image.Config{}, netpbmHeader{}, e
 		}
-		return image.Config{}, nil, err
 	}
 
 	// Store and return the image configuration.
@@ -301,24 +307,24 @@ func decodeConfigPPMWithComments(r io.Reader) (image.Config, []string, error) {
 	} else {
 		cfg.ColorModel = npcolor.RGBM64Model{M: uint16(header.Maxval)}
 	}
-	return cfg, header.Comments, nil
+	return cfg, header, nil
 }
 
 // decodeConfigPPM reads and parses a PPM header, either "raw"
 // (binary) or "plain" (ASCII).
-func decodeConfigPPM(r io.Reader) (image.Config, error) {
-	img, _, err := decodeConfigPPMWithComments(r)
+func decodeConfigPPM(r io.Reader, opts *DecodeOptions) (image.Config, error) {
+	img, _, err := decodeConfigPPMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePPMWithComments reads a complete "raw" (binary) PPM image.  Unlike
-// decodePPM, it also returns any comments appearing in the file.
-func decodePPMWithComments(r io.Reader) (image.Image, []string, error) {
+// decodePPMWithHeader reads a complete "raw" (binary) PPM image.  Unlike
+// decodePPM, it also returns the Netpbm header.
+func decodePPMWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a color image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPPMWithComments(br)
+	config, comments, err := decodeConfigPPMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 
 	// Create either a Color or a Color64 image.
@@ -345,10 +351,10 @@ func decodePPMWithComments(r io.Reader) (image.Image, []string, error) {
 	for len(data) > 0 {
 		nRead, err := br.Read(data)
 		if err != nil && err != io.EOF {
-			return img, nil, err
+			return img, netpbmHeader{}, err
 		}
 		if nRead == 0 {
-			return img, nil, errors.New("Failed to read binary PPM data")
+			return img, netpbmHeader{}, fmt.Errorf("failed to read the expected amount of binary PPM data: %w", ErrParsing)
 		}
 		data = data[nRead:]
 	}
@@ -356,32 +362,32 @@ func decodePPMWithComments(r io.Reader) (image.Image, []string, error) {
 }
 
 // decodePPM reads a complete "raw" (binary) PPM image.
-func decodePPM(r io.Reader) (image.Image, error) {
-	img, _, err := decodePPMWithComments(r)
+func decodePPM(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePPMWithHeader(r, opts)
 	return img, err
 }
 
-// decodePPMPlainWithComments reads a complete "plain" (ASCII) PPM image.
+// decodePPMPlainWithHeader reads a complete "plain" (ASCII) PPM image.
 // Unlike decodePPMPlain, it also returns any comments appearing in the file.
-func decodePPMPlainWithComments(r io.Reader) (image.Image, []string, error) {
+func decodePPMPlainWithHeader(r io.Reader, opts *DecodeOptions) (image.Image, netpbmHeader, error) {
 	// Read the image header, and use it to prepare a color image.
 	br := bufio.NewReader(r)
-	config, comments, err := decodeConfigPPMWithComments(br)
+	config, comments, err := decodeConfigPPMWithHeader(br, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, netpbmHeader{}, err
 	}
 	var img image.Image // Image to return
 
 	// Define a simple error handler.
 	nr := newNetpbmReader(br)
-	badness := func() (image.Image, []string, error) {
+	badness := func() (image.Image, netpbmHeader, error) {
 		// Something went wrong.  Either we have an error code to
 		// explain what or we make up a generic error message.
 		err := nr.Err()
 		if err == nil {
-			err = errors.New("Failed to parse ASCII PPM data")
+			err = fmt.Errorf("failed to parse ASCII PPM data: %w", ErrParsing)
 		}
-		return img, nil, err
+		return img, netpbmHeader{}, err
 	}
 
 	// Create either a Color or a Color64 image.
@@ -410,15 +416,27 @@ func decodePPMPlainWithComments(r io.Reader) (image.Image, []string, error) {
 }
 
 // decodePPMPlain reads a complete "plain" (ASCII) PPM image.
-func decodePPMPlain(r io.Reader) (image.Image, error) {
-	img, _, err := decodePPMPlainWithComments(r)
+func decodePPMPlain(r io.Reader, opts *DecodeOptions) (image.Image, error) {
+	img, _, err := decodePPMPlainWithHeader(r, opts)
 	return img, err
 }
 
 // Indicate that we can decode both raw and plain PPM files.
 func init() {
-	image.RegisterFormat("ppm", "P6", decodePPM, decodeConfigPPM)
-	image.RegisterFormat("ppm", "P3", decodePPMPlain, decodeConfigPPM)
+	image.RegisterFormat("ppm", "P6",
+		func(r io.Reader) (image.Image, error) {
+			return decodePPM(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPPM(r, nil)
+		})
+	image.RegisterFormat("ppm", "P3",
+		func(r io.Reader) (image.Image, error) {
+			return decodePPMPlain(r, nil)
+		},
+		func(r io.Reader) (image.Config, error) {
+			return decodeConfigPPM(r, nil)
+		})
 }
 
 // encodePPM writes an arbitrary image in PPM format.
