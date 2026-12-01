@@ -9,13 +9,21 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go-version:
+          - ''          # Based on go,mod
+          - oldstable
+          - stable
     steps:
-    - uses: actions/checkout@v4
+    - name: Check out the repo
+      uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.x'
+        go-version: ${{ matrix.go-version }}
+        go-version-file: go.mod
 
     - name: Build
       run: go build -v ./...
